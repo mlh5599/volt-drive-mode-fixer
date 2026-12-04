@@ -169,15 +169,20 @@ with it.
   centre stack stops offering HOLD and MOUNTAIN at all — observed in the field
   (a restart after parking on a nearly-flat pack) and caught on the wire in a
   full-drain capture. Walking a menu that has no such entry can
-  only spend taps, so **engine running + car in NORMAL + no fresh SOC reading
-  above 24 % ⇒ the reconciler withholds its target** and reports why
+  only spend taps, so **engine running (or not yet known) + car not in HOLD ⇒
+  the reconciler does not change the mode** and reports why
   (`reconciler.charge_sustaining_block`, surfaced as `ice_block` in `status`,
-  `NO HOLD` on the LCD). The 24 % release keeps a cold-morning ERDTT start, an
-  engine-maintenance cycle, or our own working HOLD from blocking anything.
-  The check is level-triggered and self-clearing, fails **open** on an unknown
-  engine reading (a car without `0x4C5`/`0x3F9` behaves exactly as before) and
-  **closed** on an unknown SOC, and the SOC floor gets no exemption — a
-  latched floor asking for HOLD on a written-off pack is the exact drive that
+  `NO HOLD` on the LCD). There is no SOC release: the car writes the pack off
+  at a higher SOC in the cold, so a "pack still looks healthy" exception let
+  winter walks through. HOLD itself is exempt — it runs the engine on purpose.
+  The price is that a cold-morning ERDTT start waits for the engine to stop
+  before HOLD/MOUNTAIN is enforced. The check is level-triggered and
+  self-clearing and fails **closed** on an unknown engine reading — `0x1F4`
+  decodes every 25 ms, the engine frames only every 250–500 ms, so just after
+  startup the mode is known before the engine is, and that gap was exactly when
+  a restart on a spent pack got walked. An `0x4C5` OFF is not believed until
+  the `0x3F9` counter has also settled (3 s). The SOC floor gets no exemption —
+  a latched floor asking for HOLD on a written-off pack is the exact drive that
   produced it.
 - **Give up after three walks.** The gate above covers the one failure we
   understand; `safety.AttemptBudget` covers every other one without needing to
@@ -197,6 +202,15 @@ with it.
   timer: giving up is meant to be visible (`give_up` / `attempts` in `status`,
   `GAVE UP` on the LCD, one journal line per edge) and to stay given up until
   a person or the car says otherwise.
+- **A walk that sees the menu without the target stops there.** The closed
+  loop counts laps: the cursor stepping onto NORMAL from another entry. After
+  two laps without the target (`modecycle.MENU_LAPS_WITHOUT_TARGET`) it raises
+  `TargetNotOnMenu` instead of tapping on to 12. The gate reports that as
+  `not_on_menu`, and the daemon gives up on that target at once, for the rest
+  of the key cycle, with `NO HOLD` on the LCD. The same resets as the budget
+  let it look again. It takes two laps, not one, because a coalesced
+  double-step can jump over a real entry once. This backs up the engine gate:
+  it catches a missing entry even when the engine signals didn't predict it.
 - **Reconcile cadence vs. the driver.** The reconcile runs every loop but
   every switch still goes through `SafetyGate` (preconditions + the 10 s
   cooldown), so if the driver fights the selector the daemon re-asserts at

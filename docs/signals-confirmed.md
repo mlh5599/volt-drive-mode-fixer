@@ -411,15 +411,14 @@ any of it with `tools/engine_check.py <capture> [--since <epoch>]`.
   diffed by hand (same appear/disappear-ID logic `ignition_diff.py`
   implements). Reproduced across **two independent ON/OFF/ON cycles** before
   being treated as confirmed, per this project's usual bar.
-- **Not yet measured:** `0x3ED`'s own transmit period -- the Pi dropped off
-  the network mid-session before a frame-rate check could run.
-  `IGNITION_QUIET_TIMEOUT_S` (`voltdmf/state.py`) borrows
-  `BUS_QUIET_TIMEOUT_S` (2.0 s) as a documented placeholder pending that
-  measurement.
+- **Transmit period:** 250 ms (measured 2026-12-03 from the Session-8/9
+  captures: median 0.250 s, p99 0.254 s, no gap over 2 s while the ignition
+  was on). `IGNITION_QUIET_TIMEOUT_S` (`voltdmf/state.py`) borrows
+  `BUS_QUIET_TIMEOUT_S` (2.0 s), which is 8 frame periods: enough margin
+  that it does not flap.
 - Implemented: `signals.IGNITION_ADDR` / `SIGNAL_IDS["ignition"]`
   (`confirmed=True`, in `is_signal_frame`); `state.VehicleState.ignition_on`
-  (fails **closed** on ignorance, unlike `engine_running`'s fail-open union
-  -- see the property's docstring); `_DecodeListener` marks it in
+  (fails **closed** on ignorance -- see the property's docstring); `_DecodeListener` marks it in
   `canio.py`; `SafetyGate._precondition_failure()` gates both the
   reconciler's auto-walk and manual `set-mode` on it; the daemon hands the
   retry budget back on ignition-loss the same as bus-quiet; the LCD's

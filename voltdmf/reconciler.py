@@ -99,57 +99,46 @@ DEFAULT_POLL_STALE_S = 45.0
 _CHARGE_SUSTAINING_BLOCKS: frozenset[DriveMode] = frozenset(
     (DriveMode.HOLD, DriveMode.MOUNTAIN))
 
-#: Diag SOC above which a running engine is taken to be running for some
-#: reason *other* than an empty pack -- cabin heat (ERDTT) in the cold, an
-#: engine-maintenance cycle, or simply our own HOLD doing its job. In all of
-#: those the menu still offers HOLD, so the block must not apply.
-#:
-#: Session-9 fit: gauge bars ~= (SOC - 19.6) / 7.07, so 0 bars is ~19.6 % and
-#: 1 bar ~26.7 %. 24 % sits between them -- comfortably under the 30 % floor
-#: (2 bars) the reconciler works at, and comfortably over the point the car
-#: actually gives up on the pack.
-DEPLETED_PERCENT = 24.0
 
-
-def charge_sustaining_block(
-    state: VehicleState, target: DriveMode, *,
-    poll_stale_s: float = DEFAULT_POLL_STALE_S,
-) -> str | None:
+def charge_sustaining_block(state: VehicleState, target: DriveMode) -> str | None:
     """Why ``target`` cannot be selected right now, or ``None`` to go ahead.
 
-    The case this exists for, seen on the 2026-09-05 drive: park a car whose
-    pack is nearly flat, restart it, and it comes up with the engine running
-    in NORMAL, having decided the pack is done for this key cycle. The
-    drive-mode menu then does not offer HOLD at all, so walking to it cannot
-    work -- every attempt just spends taps and hits the cooldown again 10 s
-    later, for the rest of the drive.
+    The rule (owner, 2026-12-03): **on ICE and not already in HOLD, do not
+    change the mode.** Park a car whose pack is nearly flat, restart it, and
+    it comes up with the engine running in NORMAL, having decided the pack is
+    done for this key cycle. The drive-mode menu then does not offer HOLD at
+    all, so walking to it cannot work -- every attempt just spends taps.
 
-    The rule is "engine turning + car in NORMAL => HOLD and MOUNTAIN are not
-    on the menu", with one release: a *fresh* SOC reading comfortably above
-    :data:`DEPLETED_PERCENT` means the engine is running for some other
-    reason and the menu is still complete.
+    There is no SOC release any more. Session 12 let a fresh SOC above 24 %
+    through on the theory that the car only writes the pack off below that;
+    in the cold it gives up higher, and the release then sent the reconciler
+    walking a menu with no HOLD on it. The price is that a cold-morning ERDTT
+    start on a full pack waits for the engine to stop before HOLD/MOUNTAIN is
+    enforced -- a wait, never a wrong tap.
 
-    Deliberately fail-open on ignorance. An engine reading of ``None`` (no
-    0x4C5 / 0x3F9 frame decoded on this car) allows the walk, so a vehicle
-    where these two signals do not exist behaves exactly as it did before
-    they were discovered. Deliberately fail-*closed* on a missing SOC: with
-    the engine confirmed running and no idea how full the pack is, not
-    tapping is the cheap mistake.
+    HOLD is exempt because HOLD runs the engine on purpose: the engine there
+    is the mode doing its job, and the menu is complete.
+
+    Fails *closed* on an unknown engine state. ``0x1F4`` decodes every 25 ms
+    and the engine frames only every 250-500 ms, so right after the daemon
+    (or the bus) comes up the drive mode is known before the engine is --
+    and that gap is exactly when a restart on a spent pack used to get
+    walked. Both engine signals are confirmed on this car (Session 12), so
+    "unknown" only lasts until they settle.
     """
     if target not in _CHARGE_SUSTAINING_BLOCKS:
         return None
-    if state.drive_mode is not DriveMode.NORMAL:
+    if state.drive_mode is DriveMode.HOLD or state.drive_mode is target:
         return None
-    if not state.engine_running:      # False or None -- no evidence, no block
+    running = state.engine_running
+    if running is False:
         return None
-    if (state.soc_percent is not None
-            and state.soc_percent_fresh(poll_stale_s)
-            and state.soc_percent > DEPLETED_PERCENT):
-        return None
-    soc = ("unknown SOC" if state.soc_percent is None
-           else f"SOC {state.soc_percent:.0f}%")
-    return (f"engine running in NORMAL ({soc}) -- the pack is spent and "
-            f"{target.value.upper()} is not on the menu")
+    mode = ("an unknown mode" if state.drive_mode is None
+            else state.drive_mode.value.upper())
+    if running is None:
+        return (f"engine state not known yet in {mode} -- not changing modes "
+                f"until it is")
+    return f"engine running in {mode} -- not changing modes while on ICE"
 
 
 #: What each position asks for above the floor. ``None`` == "leave the car
@@ -302,8 +291,7 @@ class Reconciler:
         # a pack the car has already written off is exactly the drive that
         # produced this check: the target is right, and the menu still will
         # not take it.
-        self._ice_block = charge_sustaining_block(
-            state, target, poll_stale_s=self._poll_stale_s)
+        self._ice_block = charge_sustaining_block(state, target)
         return None if self._ice_block else target
 
     def _update_floor(self, state: VehicleState) -> None:

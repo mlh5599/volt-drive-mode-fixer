@@ -16,7 +16,7 @@ first.
 | SOC (`22 005B` UDS poll, gauge↔SOC calibration) | confirmed | 9 |
 | Range-extender engine (`0x4C5` + `0x3F9`) | confirmed, offline | 12 |
 | Reconciler + SOC-HOLD floor | implemented, deployed | 9 |
-| ICE no-hold gate + `AttemptBudget` give-up | implemented, deployed | 12 |
+| ICE no-hold gate + `AttemptBudget` give-up | implemented, deployed; gate tightened (no SOC release, fail-closed) | 12, 15 |
 | Passive SOC signal (retiring the poll) | not found — poll stands | 8, 9 |
 | 30 % floor timing over several drives | not yet validated | — |
 | `roles/voltdmf` config migration | not yet done | — |
@@ -25,6 +25,53 @@ first.
 
 Each session below links its captures and any write-up in `docs/analysis/`
 — that's where drive-by-drive outcomes live.
+
+---
+
+## Session 15 — 2026-12-03 (offline — the ICE gate stops leaking at startup and in the cold; walks notice a menu without HOLD)
+
+The owner reported that with the pack already drained and the car running on
+the engine, the DMF still tried to put the car in HOLD when it started up, and
+kept searching. The Session-12 gate had two holes that fit:
+
+- **The 24 % SOC release.** A fresh SOC above 24 % turned the gate off, on the
+  theory that the car only writes the pack off below that. In the cold it
+  gives up higher, so a drained winter pack read "healthy" and was walked.
+- **The startup race.** `0x1F4` arrives every 25 ms, `0x3F9` every 250 ms and
+  `0x4C5` every 500 ms (measured from the Session-8/9 captures). So the first
+  passes after startup see a drive mode and no engine yet, and the gate failed
+  open on that. Worse, an `0x4C5` OFF with a counter not yet watched for
+  `ENGINE_COUNTER_IDLE_S` read as a definite "off", although that is exactly
+  what `0x4C5`'s 33–42 s head-of-leg lag looks like.
+
+The new rule is the owner's: **engine running and the car not in HOLD ⇒ do not
+change the mode.** There is no SOC release. The gate fails closed on an
+unknown engine state, and `engine_running` reports `None`, not `False`, for an
+`0x4C5` OFF until the counter has settled. A target the car already sits in is
+no longer reported as blocked. Manual `set-mode sport` stays allowed.
+
+Also measured while ruling out a budget-reset loop: `0x3ED` transmits every
+**250 ms** (p99 0.254 s, no gaps >2 s while the ignition was on), so the
+2 s `IGNITION_QUIET_TIMEOUT_S` has 8× margin and cannot flap the retry
+budget mid-drive.
+
+Second, a check that doesn't depend on predicting the menu: the closed-loop
+walk now recognises a menu that does not have the target on it. It counts
+laps (the cursor stepping onto NORMAL from another entry), and after **two**
+laps without the target it stops with `TargetNotOnMenu`. On a NORMAL/SPORT
+menu that is 5 taps instead of 12. The daemon then gives up on that target
+for the key cycle straight away, with `NO HOLD` on the LCD. Two laps because
+a coalesced double-step can skip a real entry once.
+
+**Still open:** not yet driven. A cold ERDTT start on a full pack now waits
+for the engine to stop before HOLD/MOUNTAIN is enforced; that is by design.
+Nobody has yet captured the menu open on a drained pack. Next time: run
+`candump`, step through the whole menu by hand (~5 taps, ~2 s apart), and note
+how many entries the screen shows. That says whether the reduced menu skips
+HOLD, which the lap check catches, or shows it greyed out with the cursor
+still able to land on it. In that case the walk "succeeds" and only the retry
+budget stops it. A capture of the moment the car switches to the engine would
+also let us look for a passive "HOLD unavailable" flag.
 
 ---
 

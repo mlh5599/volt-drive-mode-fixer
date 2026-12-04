@@ -100,6 +100,27 @@ CURSOR_SETTLE_S = 0.2
 #: this must not regress.
 MENU_UNRESPONSIVE_TAPS = 3
 
+#: Full laps of the menu -- the cursor stepping off NORMAL and coming back
+#: round to it -- that may pass without the target appearing before the walk
+#: concludes the car is not offering it (:class:`TargetNotOnMenu`).
+#:
+#: For the drained-pack case (owner, 2026-12-03): once the car has written
+#: the pack off it stops offering HOLD/MOUNTAIN, and the walk used to keep
+#: tapping to ``MAX_WALK_TAPS`` looking for an entry that was not there.
+#:
+#: Two, not one, because a coalesced double-step can jump the cursor over
+#: one entry. One lap that skipped HOLD that way would otherwise write HOLD
+#: off for the whole key cycle. A real gap shows up the same on both laps.
+#: On a NORMAL/SPORT-only menu that is 5 taps (open, S, N, S, N) instead of
+#: 12. On a full menu the loop has already stopped at the target, so this
+#: cannot fire on a clean walk.
+#:
+#: Not yet observed on the wire: no capture has the menu open on a drained
+#: pack. If the car instead shows HOLD greyed out but still lets the cursor
+#: land on it, the walk "succeeds" here and ``AttemptBudget`` catches the
+#: commit that never happens.
+MENU_LAPS_WITHOUT_TARGET = 2
+
 #: Deprecated alias. This value was previously mis-described as a post-switch
 #: cooldown; it is the intra-walk gap (see above).
 BUTTON_PRESS_COOLDOWN_S = WALK_GAP_S
@@ -130,6 +151,26 @@ class ModeSwitchFailed(RuntimeError):
     def __init__(self, message: str, taps: int = 0) -> None:
         super().__init__(message)
         self.taps = taps
+
+
+class TargetNotOnMenu(ModeSwitchFailed):
+    """The cursor went round the menu :data:`MENU_LAPS_WITHOUT_TARGET` times
+    and never landed on the target, so the car is not offering it.
+
+    ``seen`` lists the entries the cursor did show, in order of first
+    appearance, for the log line.
+    """
+
+    def __init__(self, target: DriveMode, seen: list[DriveMode],
+                 taps: int, laps: int) -> None:
+        listed = ", ".join(m.value.upper() for m in seen)
+        super().__init__(
+            f"{target.value.upper()} is not on the menu -- {laps} laps showed "
+            f"only {listed}",
+            taps=taps,
+        )
+        self.target = target
+        self.seen = list(seen)
 
 
 class ButtonPresser(Protocol):
@@ -258,11 +299,19 @@ class ModeCycleController:
 
         Bails out early, at ``MENU_UNRESPONSIVE_TAPS``, if the cursor has
         never once opened (stayed ``None``) -- see that constant's docstring.
-        Once the cursor has opened at least once, a stuck/coalesced walk still
-        gets the full ``MAX_WALK_TAPS`` budget.
+        Also bails out with :class:`TargetNotOnMenu` once the cursor has gone
+        round the menu ``MENU_LAPS_WITHOUT_TARGET`` times without the target.
+        Otherwise a stuck/coalesced walk still gets the full
+        ``MAX_WALK_TAPS`` budget.
         """
         taps = 0
         menu_opened = False
+        # A lap is the cursor stepping *onto* NORMAL from another entry. Coming
+        # in from None is the menu reopening after a timeout, which always
+        # lands on NORMAL and says nothing about what else is on the menu.
+        prev: DriveMode | None = None
+        laps = 0
+        seen: list[DriveMode] = []
         for _ in range(MAX_WALK_TAPS):
             self._presser.send_mode_button_press()
             taps += 1
@@ -275,6 +324,14 @@ class ModeCycleController:
                 return taps
             if cursor is not None:
                 menu_opened = True
+                if cursor not in seen:
+                    seen.append(cursor)
+                if (cursor is DriveMode.NORMAL and prev is not None
+                        and prev is not DriveMode.NORMAL):
+                    laps += 1
+                    if laps >= MENU_LAPS_WITHOUT_TARGET:
+                        raise TargetNotOnMenu(target, seen, taps, laps)
+            prev = cursor
             if not menu_opened and taps >= MENU_UNRESPONSIVE_TAPS:
                 raise ModeSwitchFailed(
                     f"menu never opened in {taps} taps -- module not "

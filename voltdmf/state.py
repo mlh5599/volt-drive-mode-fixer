@@ -102,9 +102,8 @@ class VehicleState:
     def ignition_on(self) -> bool:
         """True if 0x3ED has arrived within :data:`IGNITION_QUIET_TIMEOUT_S`.
 
-        Fails CLOSED on ignorance, like ``bus_active`` and unlike
-        ``engine_running``'s union: no frame yet, or the frame has gone
-        stale, reads as ignition off. That is the safe default for a signal
+        Fails CLOSED on ignorance, like ``bus_active``: no frame yet, or the
+        frame has gone stale, reads as ignition off. That is the safe default for a signal
         whose only job is gating whether the reconciler is allowed to put
         taps on the wire -- see ``SafetyGate._precondition_failure``.
         """
@@ -167,13 +166,16 @@ class VehicleState:
           one of the two that does.
 
         So a moving counter overrides an ``off`` 0x4C5, and a ``running``
-        0x4C5 stands on its own. Both errors of this union are in the safe
-        direction: it says "running" slightly early and slightly late, and
-        the cost of that is only that a mode walk waits.
+        0x4C5 stands on its own. An ``off`` 0x4C5 is only believed once the
+        counter has settled too: until then it reads ``None``, because an
+        ``off`` there is exactly what the 33-42 s head-of-leg lag looks like
+        from a cold start. Every error of this union is in the safe
+        direction: it says "running" (or "don't know") slightly early and
+        slightly late, and the cost of that is only that a mode walk waits.
         """
         advancing = self.engine_counter_advancing()
         if self.engine_state is EngineState.UNKNOWN:
             return advancing
         if self.engine_state is EngineState.OFF:
-            return True if advancing else False
+            return advancing   # True overrides; None until the counter settles
         return True  # RUNNING, or the ramp at either edge

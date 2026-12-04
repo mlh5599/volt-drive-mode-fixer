@@ -464,6 +464,13 @@ class Daemon:
                 # later pass sees byte 1 agree -- so this counts either way,
                 # and note_reached() above is what forgives it.
                 self._note_attempt(desired)
+            if outcome.not_on_menu:
+                # The walk saw the menu without `desired` on it. Another
+                # walk would only see the same thing, so stop for this key
+                # cycle; the usual resets (SW1, set-mode, arm, reload, key
+                # off) let it look again.
+                self._attempts.mark_not_on_menu(desired)
+                self._note_give_up(self._attempts.give_up_reason(desired))
             if outcome.sent:
                 self._walk_settle_until = time.monotonic() + WALK_SETTLE_S
         else:
@@ -1004,7 +1011,10 @@ class Daemon:
                 "cycle_len": len(CYCLE),
                 "floor_latched": self._reconciler.floor_latched,
                 "soc_fresh": fresh,
-                "ice_blocked": self._reconciler.ice_block is not None,
+                # "NO HOLD" on the LCD means "the car is not offering it",
+                # whether the engine gate predicted that or a walk saw it.
+                "ice_blocked": (self._reconciler.ice_block is not None
+                                or self._attempts.not_on_menu),
                 "gave_up": self._give_up_logged is not None,
                 "flashing": time.monotonic() < self._selector_flash_until}
 

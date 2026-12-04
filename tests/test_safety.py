@@ -1,10 +1,12 @@
 import pytest
 
-from voltdmf.modecycle import ModeSwitchFailed
+from voltdmf.modecycle import ModeSwitchFailed, TargetNotOnMenu
 from voltdmf.safety import (AttemptBudget, MODE_SWITCH_COOLDOWN_S,
                             SafetyGate)
 from voltdmf.signals import DriveMode, EngineState, ShiftPosition
 from voltdmf.state import VehicleState
+
+from tests._engine import settle_engine_counter
 
 
 class FakeController:
@@ -36,7 +38,7 @@ def _state(**kw):
     st = VehicleState(**kw)
     st.mark_signal_seen()
     st.mark_ignition_seen()
-    return st
+    return settle_engine_counter(st)
 
 
 def test_blocks_when_bus_quiet():
@@ -173,6 +175,25 @@ def test_failed_walk_reports_the_taps_actually_sent():
     assert outcome.blocked is True
 
 
+def test_a_walk_that_found_no_target_says_so():
+    class _NoHold:
+        def switch_to(self, target, *, force=False):
+            raise TargetNotOnMenu(target, [DriveMode.NORMAL, DriveMode.SPORT],
+                                  taps=5, laps=2)
+
+    gate = SafetyGate(_NoHold(), cooldown_s=0.0)
+    outcome = gate.request_verbose(DriveMode.HOLD, _state(drive_mode=DriveMode.NORMAL))
+    assert outcome.not_on_menu is True
+    assert outcome.presses == 5
+    assert outcome.sent is False and outcome.blocked is True
+    assert "not on the menu" in outcome.reason
+
+
+def test_an_ordinary_failed_walk_is_not_flagged_not_on_menu():
+    gate = SafetyGate(_FailingController(12), cooldown_s=0.0)
+    assert gate.request_verbose(DriveMode.HOLD, _state()).not_on_menu is False
+
+
 def test_failed_walk_without_a_tap_count_still_reports_zero():
     """Any other exception has no ``taps``; must not crash on the getattr."""
 
@@ -298,7 +319,29 @@ def test_snapshot_is_json_shaped():
     b = _budget()
     b.record_attempt(DriveMode.HOLD)
     assert b.snapshot() == {"target": "hold", "attempts": 1,
-                            "max_attempts": 3, "gave_up": False}
+                            "max_attempts": 3, "gave_up": False,
+                            "not_on_menu": False}
+
+
+def test_not_on_menu_gives_up_on_the_first_walk():
+    b = _budget()
+    b.record_attempt(DriveMode.HOLD)
+    b.mark_not_on_menu(DriveMode.HOLD)
+    assert b.exhausted(DriveMode.HOLD) is True
+    assert "not on the menu" in b.give_up_reason(DriveMode.HOLD)
+    assert b.snapshot()["not_on_menu"] is True
+
+
+def test_not_on_menu_clears_with_the_count():
+    b = _budget()
+    b.mark_not_on_menu(DriveMode.HOLD)
+    b.reset()
+    assert b.not_on_menu is False
+    assert b.exhausted(DriveMode.HOLD) is False
+    b.mark_not_on_menu(DriveMode.HOLD)
+    b.record_attempt(DriveMode.MOUNTAIN)   # new target is new intent
+    assert b.not_on_menu is False
+    assert b.exhausted(DriveMode.MOUNTAIN) is False
 
 
 def test_a_budget_of_one_gives_up_immediately():

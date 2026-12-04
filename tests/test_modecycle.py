@@ -3,12 +3,14 @@ import pytest
 from voltdmf.modecycle import (
     CURSOR_SETTLE_S,
     MAX_WALK_TAPS,
+    MENU_LAPS_WITHOUT_TARGET,
     MENU_UNRESPONSIVE_TAPS,
     WALK_GAP_S,
     ModeCycleController,
     ModeSwitchFailed,
     ModeUnknownError,
     PressCountingModeTracker,
+    TargetNotOnMenu,
     presses_to_reach,
 )
 from voltdmf.signals import MODE_CYCLE_ORDER, DriveMode
@@ -331,3 +333,101 @@ def test_closed_loop_settles_before_reading_cursor():
     )
     ctl.switch_to(S)  # 2 taps: settle, gap, settle
     assert sleeps == [CURSOR_SETTLE_S, WALK_GAP_S, CURSOR_SETTLE_S]
+
+
+# -- lap check: the target is not on the menu at all ------------------------
+#
+# Owner, 2026-12-03: on a drained pack the car stops offering HOLD, and the
+# walk kept tapping to MAX_WALK_TAPS looking for it.
+
+class ScriptedCursor:
+    """Cursor that reads ``script[tap - 1]`` after each tap (last one sticks)."""
+
+    def __init__(self, script):
+        self._script = list(script)
+        self._tap = 0
+
+    def on_tap(self):
+        self._tap += 1
+
+    def read(self):
+        if self._tap == 0:
+            return None
+        return self._script[min(self._tap, len(self._script)) - 1]
+
+
+class ReducedMenuCursor(WalkingCursor):
+    """A menu with only some of the entries on it, in the usual order."""
+
+    def __init__(self, entries):
+        super().__init__()
+        self._entries = entries
+
+    def read(self):
+        self.reads += 1
+        return self._entries[self._idx % len(self._entries)]
+
+    def on_tap(self):
+        self._tap += 1
+        self._idx = 0 if self._tap == 1 else self._idx + 1
+
+
+def test_two_laps_without_the_target_stop_the_walk():
+    cur = ReducedMenuCursor([N, S])
+    ctl, presser = _closed_controller([N], cur)
+    with pytest.raises(TargetNotOnMenu) as exc:
+        ctl.switch_to(H)
+    # open N, S, N (lap 1), S, N (lap 2)
+    assert presser.presses == 5
+    assert exc.value.taps == 5
+    assert exc.value.target is H
+    assert exc.value.seen == [N, S]
+    assert "HOLD is not on the menu" in str(exc.value)
+    assert MENU_LAPS_WITHOUT_TARGET == 2
+
+
+def test_not_on_menu_is_still_a_mode_switch_failure():
+    """tools/set_mode.py and drive_log.py catch ModeSwitchFailed -- the new
+    case must not escape them."""
+    assert issubclass(TargetNotOnMenu, ModeSwitchFailed)
+
+
+def test_mountain_missing_too_is_seen_on_a_three_entry_menu():
+    cur = ReducedMenuCursor([N, S, H])
+    ctl, presser = _closed_controller([N], cur)
+    with pytest.raises(TargetNotOnMenu):
+        ctl.switch_to(M)
+    assert presser.presses == 7       # N S H N S H N
+
+
+def test_one_lap_that_skipped_the_target_is_not_enough():
+    """A coalesced double-step jumps MOUNTAIN->NORMAL, skipping HOLD on lap
+    one. HOLD is really there, so lap two has to find it."""
+    cur = ScriptedCursor([N, S, M, N, S, M, H])
+    ctl, presser = _closed_controller([N], cur)
+    assert ctl.switch_to(H) == 7
+
+
+def test_a_menu_reopening_after_a_timeout_is_not_a_lap():
+    """None -> NORMAL is the menu reopening, not the cursor coming round."""
+    cur = ScriptedCursor([N, S, None, N, S, None, N, S, M, H])
+    ctl, presser = _closed_controller([N], cur)
+    assert ctl.switch_to(H) == 10
+
+
+def test_a_cursor_stuck_on_normal_is_not_a_lap():
+    """Dropped taps leave the cursor where it was -- that is the full-budget
+    case, not "not on the menu"."""
+    cur = ScriptedCursor([N])
+    ctl, presser = _closed_controller([S], cur)
+    with pytest.raises(ModeSwitchFailed) as exc:
+        ctl.switch_to(H)
+    assert not isinstance(exc.value, TargetNotOnMenu)
+    assert presser.presses == MAX_WALK_TAPS
+
+
+@pytest.mark.parametrize("target", [S, M, H])
+def test_the_lap_check_never_fires_on_a_full_menu(target):
+    cur = WalkingCursor()
+    ctl, _ = _closed_controller([N], cur)
+    assert ctl.switch_to(target) == presses_to_reach(target)

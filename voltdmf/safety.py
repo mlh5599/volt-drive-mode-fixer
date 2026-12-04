@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from .modecycle import ModeCycleController
+from .modecycle import ModeCycleController, TargetNotOnMenu
 from .reconciler import charge_sustaining_block
 from .signals import DriveMode
 from .state import VehicleState
@@ -68,12 +68,16 @@ class RequestOutcome:
     ``blocked`` -- a precondition, the cooldown, or an error stopped it (as
     opposed to a clean no-op because the car already reads ``target``).
     ``reason`` -- always a short human-readable phrase.
+    ``not_on_menu`` -- the walk went round the menu and the target was not
+    on it (:class:`~voltdmf.modecycle.TargetNotOnMenu`). Retrying cannot help
+    until the car offers it again, so the daemon gives up straight away.
     """
 
     sent: bool
     presses: int
     blocked: bool
     reason: str
+    not_on_menu: bool = False
 
 
 class AttemptBudget:
@@ -91,7 +95,9 @@ class AttemptBudget:
     the count over. An attempt is *a walk that put taps on the wire*, not a
     loop pass: a walk suppressed by the cooldown, by a precondition, or by
     the ICE block costs nothing and is not counted, so a car sitting with a
-    quiet bus does not burn the budget.
+    quiet bus does not burn the budget. A walk that *saw* the target missing
+    from the menu (:meth:`mark_not_on_menu`) spends the whole budget at once:
+    a second look would see the same menu.
 
     Nothing here is persisted and nothing expires on a timer. It clears when
     the car reaches the target (however it got there -- the driver's own
@@ -107,6 +113,7 @@ class AttemptBudget:
         self._max = max_attempts
         self._target: DriveMode | None = None
         self._attempts = 0
+        self._not_on_menu = False
 
     @property
     def target(self) -> DriveMode | None:
@@ -121,14 +128,23 @@ class AttemptBudget:
     def max_attempts(self) -> int:
         return self._max
 
+    @property
+    def not_on_menu(self) -> bool:
+        """Did a walk see that the car is not offering the current target?"""
+        return self._not_on_menu
+
     def exhausted(self, target: DriveMode) -> bool:
         """Has ``target`` used up the budget?"""
-        return target is self._target and self._attempts >= self._max
+        return target is self._target and (
+            self._not_on_menu or self._attempts >= self._max)
 
     def give_up_reason(self, target: DriveMode) -> str | None:
         """Human-readable "why not", or ``None`` to keep trying."""
         if not self.exhausted(target):
             return None
+        if self._not_on_menu:
+            return (f"{target.value.upper()} is not on the menu -- gave up "
+                    f"for this key cycle (tap SW1 or run set-mode to retry)")
         return (f"{target.value.upper()} unreachable -- gave up after "
                 f"{self._attempts} attempts (tap SW1 or run set-mode to retry)")
 
@@ -137,8 +153,18 @@ class AttemptBudget:
         if target is not self._target:
             self._target = target
             self._attempts = 0
+            self._not_on_menu = False
         self._attempts += 1
         return self._attempts
+
+    def mark_not_on_menu(self, target: DriveMode) -> None:
+        """A walk went round the menu and ``target`` was not on it: give up
+        now rather than spend the rest of the budget finding that out again.
+        Cleared by everything that clears the count."""
+        if target is not self._target:
+            self._target = target
+            self._attempts = 0
+        self._not_on_menu = True
 
     def note_reached(self, target: DriveMode) -> None:
         """The car is now in ``target`` -- whatever we were counting is done."""
@@ -148,6 +174,7 @@ class AttemptBudget:
     def reset(self) -> None:
         self._target = None
         self._attempts = 0
+        self._not_on_menu = False
 
     def snapshot(self) -> dict:
         return {
@@ -156,6 +183,7 @@ class AttemptBudget:
             "max_attempts": self._max,
             "gave_up": (self._target is not None
                         and self.exhausted(self._target)),
+            "not_on_menu": self._not_on_menu,
         }
 
 
@@ -243,6 +271,13 @@ class SafetyGate:
                 self._controller.switch_to(target, force=True)
                 if force
                 else self._controller.switch_to(target)
+            )
+        except TargetNotOnMenu as exc:
+            # Expected on a drained pack, not a fault -- no traceback.
+            log.warning("mode switch to %s abandoned: %s", target.value, exc)
+            self._last_switch = self._monotonic()
+            return RequestOutcome(
+                False, exc.taps, True, f"switch failed: {exc}", not_on_menu=True
             )
         except Exception as exc:  # fail-passive: never propagate into the RX loop
             log.exception("mode switch to %s failed; staying passive", target.value)

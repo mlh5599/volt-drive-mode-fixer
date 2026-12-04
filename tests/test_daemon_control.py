@@ -15,6 +15,8 @@ from voltdmf.reconciler import Position
 from voltdmf.signals import DriveMode, EngineState, ShiftPosition
 from voltdmf.state import VehicleState
 
+from tests._engine import settle_engine_counter
+
 
 def _config(*, position="hold-soc", **over):
     raw = {
@@ -69,7 +71,7 @@ def _active_state(**kw):
         st.soc_source = "poll"
     st.mark_signal_seen()
     st.mark_ignition_seen()
-    return st
+    return settle_engine_counter(st)
 
 
 # --- arm / disarm --------------------------------------------------------
@@ -908,6 +910,34 @@ def test_giving_up_is_logged_once_not_every_pass(caplog):
     assert sum("giving up:" in r.message for r in caplog.records) == 1
 
 
+def _no_hold_on_menu():
+    d = _daemon(position="hold-now")
+    d._state = _active_state(shift=ShiftPosition.DRIVE,
+                             drive_mode=DriveMode.NORMAL)
+    d._gate = _FakeGate(RequestOutcome(
+        False, 5, True, "switch failed: HOLD is not on the menu",
+        not_on_menu=True))
+    return d
+
+
+def test_a_walk_that_saw_no_hold_on_the_menu_is_the_last_one():
+    d = _no_hold_on_menu()
+    _passes(d, 6)
+    assert d._gate.request_calls == [DriveMode.HOLD]
+    assert "not on the menu" in d._status_snapshot()["give_up"]
+    assert d._status_snapshot()["attempts"]["not_on_menu"] is True
+    # The LCD says what the car is doing, not just that we stopped.
+    assert d._lcd_selector()["ice_blocked"] is True
+
+
+def test_sw1_lets_the_device_look_at_the_menu_again():
+    d = _no_hold_on_menu()
+    _passes(d, 2)
+    d._handle_command("setpoint", {"mode": "hold-now"})
+    _passes(d, 1)
+    assert d._gate.request_calls == [DriveMode.HOLD] * 2
+
+
 def test_a_sw1_tap_is_the_drivers_way_out():
     d = _walking()
     _passes(d, 5)
@@ -971,4 +1001,5 @@ def test_the_attempt_count_is_json_serialisable():
     _passes(d, 2)
     snap = json.loads(json.dumps(d._status_snapshot()))
     assert snap["attempts"] == {"target": "mountain", "attempts": 2,
-                                "max_attempts": 3, "gave_up": False}
+                                "max_attempts": 3, "gave_up": False,
+                                "not_on_menu": False}

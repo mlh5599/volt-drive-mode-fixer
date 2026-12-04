@@ -2,12 +2,14 @@ import time
 
 import pytest
 
-from voltdmf.reconciler import (CYCLE, DEPLETED_PERCENT, Position, Reconciler,
+from voltdmf.reconciler import (CYCLE, Position, Reconciler,
                                 build_reconciler, charge_sustaining_block,
                                 resolve_position)
 from voltdmf.config import parse_config
 from voltdmf.signals import DriveMode, EngineState
 from voltdmf.state import VehicleState
+
+from tests._engine import settle_engine_counter
 
 #: Older than the reconciler's poll_stale_s, so the b3 failsafe is live.
 _WARMED_UP = 1000.0
@@ -51,7 +53,7 @@ def _state(*, pct=None, pct_age_s=0.0, bar=None) -> VehicleState:
         st.soc_source = "poll"
     st.soc_bar_raw = bar
     st.mark_signal_seen()
-    return st
+    return settle_engine_counter(st)
 
 
 # -- construction --------------------------------------------------------
@@ -351,24 +353,39 @@ def _spent(*, mode=DriveMode.NORMAL, engine=EngineState.RUNNING, pct=None,
 
 
 @pytest.mark.parametrize("target", [DriveMode.HOLD, DriveMode.MOUNTAIN])
-def test_block_names_the_target_the_menu_will_not_offer(target):
+def test_on_ice_outside_hold_nothing_is_walked_to(target):
     reason = charge_sustaining_block(_spent(pct=21.0), target)
     assert reason is not None
-    assert target.value.upper() in reason
-    assert "21%" in reason
+    assert "engine running in NORMAL" in reason
 
 
 @pytest.mark.parametrize("target", [DriveMode.NORMAL, DriveMode.SPORT])
 def test_only_hold_and_mountain_can_be_blocked(target):
-    # NORMAL is what the car drops *to*, and SPORT stays selectable.
+    # NORMAL is what the car drops *to*, and SPORT stays selectable -- and a
+    # hand-typed `set-mode sport` goes through this same check.
     assert charge_sustaining_block(_spent(pct=21.0), target) is None
 
 
-def test_no_block_once_the_car_is_out_of_normal():
+def test_no_block_once_the_car_is_in_hold():
     """If the car reads HOLD, the menu took it -- engine or no engine. This
     is the ordinary case of HOLD working: it runs the engine on purpose."""
     st = _spent(mode=DriveMode.HOLD, pct=21.0)
     assert charge_sustaining_block(st, DriveMode.HOLD) is None
+    assert charge_sustaining_block(st, DriveMode.MOUNTAIN) is None
+
+
+@pytest.mark.parametrize("mode", [DriveMode.MOUNTAIN, DriveMode.SPORT])
+def test_any_mode_but_hold_is_left_alone_on_ice(mode):
+    """Owner's rule (2026-12-03): not in HOLD and on ICE => do not change
+    the mode. Not just NORMAL."""
+    assert charge_sustaining_block(_spent(mode=mode, pct=21.0), DriveMode.HOLD)
+
+
+def test_already_at_the_target_is_not_reported_as_blocked():
+    """Sitting in MOUNTAIN on the MOUNTAIN detent with the engine running is
+    the device succeeding, not being held off -- no NO HOLD on the LCD."""
+    st = _spent(mode=DriveMode.MOUNTAIN, pct=21.0)
+    assert charge_sustaining_block(st, DriveMode.MOUNTAIN) is None
 
 
 def test_no_block_with_the_engine_off():
@@ -377,38 +394,32 @@ def test_no_block_with_the_engine_off():
     assert charge_sustaining_block(st, DriveMode.HOLD) is None
 
 
-def test_fails_open_when_the_engine_is_unknown():
-    """A car that never puts 0x4C5 or 0x3F9 on the wire must behave exactly
-    as it did before these signals were found."""
+def test_fails_closed_while_the_engine_is_unknown():
+    """0x1F4 decodes every 25 ms, the engine frames every 250-500 ms: right
+    after startup the mode is known before the engine is, and that is when a
+    restart on a spent pack used to get walked."""
     st = _spent(engine=EngineState.UNKNOWN, pct=21.0)
+    st.engine_run_counter = None
     assert st.engine_running is None
-    assert charge_sustaining_block(st, DriveMode.HOLD) is None
+    reason = charge_sustaining_block(st, DriveMode.HOLD)
+    assert reason is not None and "not known yet" in reason
 
 
-def test_a_healthy_pack_releases_the_block():
-    """Engine running at 60 % is ERDTT cabin heat or a maintenance cycle --
-    the pack is not spent, so HOLD is still on the menu."""
-    assert charge_sustaining_block(_spent(pct=60.0), DriveMode.HOLD) is None
+def test_4c5_off_with_an_unsettled_counter_still_holds_off():
+    """An 0x4C5 'off' at a cold start is what the 33-42 s head-of-leg lag
+    looks like -- not proof the engine is stopped."""
+    st = _spent(engine=EngineState.OFF, pct=21.0)
+    st.engine_run_counter = None
+    st.note_engine_run_counter(1)
+    assert charge_sustaining_block(st, DriveMode.HOLD) is not None
 
 
-def test_the_release_needs_a_fresh_reading():
-    """A healthy number from before the car was parked proves nothing about
-    the pack now."""
-    st = _spent(pct=60.0, pct_age_s=600.0)
-    assert charge_sustaining_block(st, DriveMode.HOLD, poll_stale_s=45.0)
-
-
-def test_fails_closed_when_soc_is_unknown():
-    """Engine confirmed running and no idea how full the pack is: not
-    tapping is the cheap mistake."""
-    reason = charge_sustaining_block(_spent(pct=None), DriveMode.HOLD)
-    assert reason is not None and "unknown SOC" in reason
-
-
-def test_a_spent_pack_just_under_the_line_still_blocks():
-    assert charge_sustaining_block(_spent(pct=DEPLETED_PERCENT), DriveMode.HOLD)
-    assert charge_sustaining_block(
-        _spent(pct=DEPLETED_PERCENT + 0.1), DriveMode.HOLD) is None
+@pytest.mark.parametrize("pct", [None, 21.0, 30.0, 60.0, 100.0])
+def test_soc_never_releases_the_block(pct):
+    """The Session-12 24 % release is gone: in the cold the car writes the
+    pack off above it, and the release sent the reconciler walking a menu
+    with no HOLD on it. A cold ERDTT start on a full pack now just waits."""
+    assert charge_sustaining_block(_spent(pct=pct), DriveMode.HOLD)
 
 
 # -- the block as the reconciler applies it ------------------------------

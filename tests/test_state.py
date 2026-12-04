@@ -114,13 +114,17 @@ def test_a_moving_counter_overrides_a_stale_off(clock):
     assert st.engine_running is True
 
 
-def test_4c5_off_with_an_unsettled_counter_still_reads_false(clock):
-    """0x4C5 OFF plus "don't know yet" is not enough to claim the engine is
-    running -- it resolves to off, which is the pre-engine-signal behaviour."""
+def test_4c5_off_with_an_unsettled_counter_reads_unknown(clock):
+    """0x4C5 OFF is what the 33-42 s head-of-leg lag looks like from a cold
+    start, so it is not believed until the counter has settled too. The ICE
+    gate fails closed on this ``None``."""
     st = VehicleState()
     st.engine_state = EngineState.OFF
+    assert st.engine_running is None           # no 0x3F9 yet
     st.note_engine_run_counter(1)
     assert st.engine_counter_advancing() is None
+    assert st.engine_running is None
+    clock.advance(ENGINE_COUNTER_IDLE_S + 0.1)
     assert st.engine_running is False
 
 

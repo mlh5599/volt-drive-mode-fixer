@@ -167,6 +167,11 @@ honoured it. Same engine, entirely different menu.
 
 That difference is the whole gate:
 
+> **Superseded 2026-12-03 (Session 15):** the 24 % release below let drained
+> winter packs through and the gate failed open at startup. The rule is now
+> "engine running (or not yet known) and not in HOLD ⇒ do not change the
+> mode", with no SOC release — see `docs/field-session-log.md` Session 15.
+
 > engine running **and** car in NORMAL **and** no fresh SOC reading above
 > `DEPLETED_PERCENT` (24 %) ⇒ HOLD and MOUNTAIN are not on the menu, so do
 > not walk to them.
