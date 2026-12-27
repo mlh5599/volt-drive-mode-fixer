@@ -1,5 +1,9 @@
 # Dash enclosure — Pi 3B+ / PiCAN2 / SparkFun 20×4 LCD
 
+> **Do not print this one as is.** It puts the DB9 on the PiCAN2's short edge; on
+> the Rev B board it is on the long edge opposite the GPIO header. Use the
+> [console-post enclosure](README-console.md) instead.
+
 Parametric 3D-printable case for the in-car drive-mode-fixer stack, sized to
 mount on the dash **left of the steering wheel, between the wheel and the door,
 just above the vent**, with the screen pitched back toward the driver.
